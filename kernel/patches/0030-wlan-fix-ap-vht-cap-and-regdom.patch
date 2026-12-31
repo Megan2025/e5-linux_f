@@ -1,0 +1,78 @@
+From: e5-linux-user <user@localhost>
+Subject: [PATCH] wifi: sprd_wlan_combo: mask bogus AP HT/VHT caps and skip AP "00" regdom hint
+
+The sc2355_marlin3_lite firmware reports HT/VHT capability bits (including
+LDPC, SGI-40/80, STBC, SU/MU beamformee, 4-antenna STS, and VHT-TXOP-PS)
+that its 1x1 AP SME does not reliably support, causing strict stations
+such as iOS to fail association on 40/80 MHz channels unless hostapd
+manually masks every flag out.
+
+In addition, sprd_init_fw() unconditionally issues regulatory_hint("00")
+when opening an AP interface, which races asynchronously with hostapd's
+configured country_code on cold boot and leaves 5 GHz wide channels
+unusable until reloaded.
+
+Mask the unsupported HT/VHT capability bits in sc2355_ht_cap_update() and
+sc2355_vht_cap_update(), and only send the "00" regulatory_hint() for
+station mode.
+
+---
+diff --git a/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c b/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c
+index 97874c5..1e4757f 100644
+--- a/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c
++++ b/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c
+@@ -1792,7 +1792,12 @@ int sprd_init_fw(struct sprd_vif *vif)
+ 	vif->state |= VIF_STATE_OPEN;
+ 	sprd_hif_fill_all_buffer(&priv->hif);
+ 
+-	if (vif->mode == SPRD_MODE_AP || vif->mode == SPRD_MODE_STATION) {
++	/*
++	 * e5-linux: skip the "00" world regulatory hint when starting AP mode;
++	 * otherwise it races asynchronously with hostapd's country_code on
++	 * cold boot and breaks 5 GHz 40/80 MHz channel setup.
++	 */
++	if (vif->mode == SPRD_MODE_STATION) {
+ 		ret = regulatory_hint(priv->wiphy, country_alpha);
+ 		netdev_dbg(vif->ndev, "%s type %d, mode %d, name %s, regulatory_hint ret = %d.\n",
+ 			   __func__, type, vif->mode, vif->name, ret);
+diff --git a/drivers/unisoc_platform/sprd_wlan_combo/sc2355/init.c b/drivers/unisoc_platform/sprd_wlan_combo/sc2355/init.c
+index 450cccf..ba7bb49 100644
+--- a/drivers/unisoc_platform/sprd_wlan_combo/sc2355/init.c
++++ b/drivers/unisoc_platform/sprd_wlan_combo/sc2355/init.c
+@@ -84,6 +84,15 @@ static void sc2355_ht_cap_update(struct ieee80211_sta_ht_cap *ht_info,
+ 		wl_all("%s, %d, sec2->ht_cap_info=%x\n",
+ 			 __func__, __LINE__, sec2->ht_cap_info);
+ 	}
++	/*
++	 * e5-linux: sc2355_marlin3_lite firmware advertises LDPC, SGI-40 and
++	 * STBC bits that its 1x1 AP SME does not honour reliably, causing
++	 * strict clients (notably iOS) to fail association on 40/80 MHz.
++	 */
++	ht_info->cap &= ~(IEEE80211_HT_CAP_LDPC_CODING |
++			  IEEE80211_HT_CAP_SGI_40 |
++			  IEEE80211_HT_CAP_TX_STBC |
++			  IEEE80211_HT_CAP_RX_STBC);
+ 	wl_all("%s, %d, ht_info->cap=%x\n", __func__, __LINE__, ht_info->cap);
+ 	/* set Supported MCS rates */
+ 	memcpy(&ht_info->mcs, &sec2->ht_mcs_set,
+@@ -99,6 +108,20 @@ static void sc2355_vht_cap_update(struct ieee80211_sta_vht_cap *vht_cap,
+ 	vht_cap->vht_supported = true;
+ 	if (sec2->vht_cap_info)
+ 		vht_cap->cap = sec2->vht_cap_info;
++	/*
++	 * e5-linux: strip VHT capability bits that the 1x1 sc2355_marlin3_lite
++	 * AP firmware falsely advertises (0x01b07031 includes RXLDPC, SGI-80,
++	 * SU/MU beamformee, 4-antenna STS and VHT-TXOP-PS), which makes iOS
++	 * stations reject 40/80 MHz AP association.
++	 */
++	vht_cap->cap &= ~(IEEE80211_VHT_CAP_RXLDPC |
++			  IEEE80211_VHT_CAP_SHORT_GI_80 |
++			  IEEE80211_VHT_CAP_TXSTBC |
++			  IEEE80211_VHT_CAP_RXSTBC_MASK |
++			  IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
++			  IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK |
++			  IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
++			  IEEE80211_VHT_CAP_VHT_TXOP_PS);
+ 	memcpy(&vht_cap->vht_mcs, &sec2->vht_mcs_set,
+ 	       sizeof(struct ieee80211_vht_mcs_info));
+ }
