@@ -1,0 +1,100 @@
+name: Build Changxing60 WLAN module
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: Kernel repository (owner/repo)
+        default: sprd-linux-devs/linux
+        required: true
+      kernel_ref:
+        description: Kernel branch, tag, or commit
+        default: e5-6.18
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-wlan:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout e5-linux fork
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo || 'sprd-linux-devs/linux' }}
+          ref: ${{ inputs.kernel_ref || 'e5-6.18' }}
+          path: linux-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install compiler tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm make bc bison flex libssl-dev libelf-dev dwarves gcc-aarch64-linux-gnu kmod
+
+      - name: Apply Wi-Fi patches and build sprd_wlan_combo.ko
+        run: |
+          set -euo pipefail
+          export LOCALVERSION=
+
+          # 1. Verify running config uploaded from router (/proc/config.gz)
+          if [ ! -f "$GITHUB_WORKSPACE/changxing60-config.gz" ]; then
+            echo "::error::Missing changxing60-config.gz in repo root. Copy /proc/config.gz from router and upload it first."
+            exit 1
+          fi
+
+          # 2. Apply 0027 (if not already present) and 0030 (required)
+          if [ -f "$GITHUB_WORKSPACE/kernel/patches/0027-wlan-no-p2p.patch" ]; then
+            if git -C linux-src apply --check "$GITHUB_WORKSPACE/kernel/patches/0027-wlan-no-p2p.patch" 2>/dev/null; then
+              git -C linux-src apply "$GITHUB_WORKSPACE/kernel/patches/0027-wlan-no-p2p.patch"
+              echo "Applied 0027-wlan-no-p2p.patch"
+            else
+              echo "0027-wlan-no-p2p.patch already applied or skipped"
+            fi
+          fi
+
+          git -C linux-src apply --verbose "$GITHUB_WORKSPACE/kernel/patches/0030-wlan-fix-ap-vht-cap-and-regdom.patch"
+
+          # 3. Match running router kernel SUBLEVEL (6.18.54) so vermagic matches exactly
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' linux-src/Makefile
+          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 54/' linux-src/Makefile
+
+          # 4. Prepare build directory with exact router .config
+          mkdir -p "$RUNNER_TEMP/build" "$RUNNER_TEMP/out"
+          gzip -dc "$GITHUB_WORKSPACE/changxing60-config.gz" > "$RUNNER_TEMP/build/.config"
+
+          MAKE_ARGS=(
+            -C "$GITHUB_WORKSPACE/linux-src"
+            "O=$RUNNER_TEMP/build"
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            KBUILD_MODPOST_WARN=1
+          )
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+          make "${MAKE_ARGS[@]}" -j4 modules_prepare
+          make "${MAKE_ARGS[@]}" -j4 drivers/unisoc_platform/sprd_wlan_combo/sprd_wlan_combo.ko
+
+          KO="$RUNNER_TEMP/build/drivers/unisoc_platform/sprd_wlan_combo/sprd_wlan_combo.ko"
+          cp "$KO" "$RUNNER_TEMP/out/sprd_wlan_combo.ko"
+          llvm-strip --strip-debug "$RUNNER_TEMP/out/sprd_wlan_combo.ko"
+
+          echo "=== Built module info ==="
+          modinfo "$RUNNER_TEMP/out/sprd_wlan_combo.ko"
+          ls -lh "$RUNNER_TEMP/out/sprd_wlan_combo.ko"
+
+      - name: Upload sprd_wlan_combo.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: changxing60-sprd_wlan_combo
+          path: ${{ runner.temp }}/out/sprd_wlan_combo.ko
+          if-no-files-found: error
