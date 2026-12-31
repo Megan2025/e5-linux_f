@@ -70,6 +70,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/build" "$RUNNER_TEMP/out"
           gzip -dc "$GITHUB_WORKSPACE/changxing60-config.gz" > "$RUNNER_TEMP/build/.config"
 
+          # Disable module BTF so linking a standalone .ko does not require a full vmlinux build
+          "$GITHUB_WORKSPACE/linux-src/scripts/config" --file "$RUNNER_TEMP/build/.config" \
+            --disable DEBUG_INFO_BTF_MODULES \
+            --disable DEBUG_INFO_BTF
+
           MAKE_ARGS=(
             -C "$GITHUB_WORKSPACE/linux-src"
             "O=$RUNNER_TEMP/build"
@@ -81,7 +86,7 @@ jobs:
           )
 
           make "${MAKE_ARGS[@]}" olddefconfig
-          make "${MAKE_ARGS[@]}" -j4 modules_prepare
+          make "${MAKE_ARGS[@]}" -j4 modules_prepare scripts/module.lds
           make "${MAKE_ARGS[@]}" -j4 drivers/unisoc_platform/sprd_wlan_combo/sprd_wlan_combo.ko
 
           KO="$RUNNER_TEMP/build/drivers/unisoc_platform/sprd_wlan_combo/sprd_wlan_combo.ko"
